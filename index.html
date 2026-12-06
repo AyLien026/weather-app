@@ -13,7 +13,8 @@
 <script>
 const stations={"10326":"Bielefeld","10320":"Gütersloh","10325":"Bad Salzuflen","10426":"Paderborn","10324":"Minden","K1524":"Herford","K9097":"Detmold"};
 const el=id=>document.getElementById(id), select=el('station');
-Object.entries(stations).forEach(([id,name])=>select.add(new Option(name,id)));
+Object.entries(stations).sort((a,b)=>a[0]==='10326'?-1:b[0]==='10326'?1:a[1].localeCompare(b[1],'de')).forEach(([id,name])=>select.add(new Option(name,id)));
+select.value='10326';
 try{const saved=localStorage.getItem('station'); if(stations[saved])select.value=saved;}catch(e){}
 const fmt=(n,d=0)=>Number.isFinite(n)?n.toLocaleString('de-DE',{minimumFractionDigits:d,maximumFractionDigits:d}):'–';
 const dt=(s,opts)=>new Intl.DateTimeFormat('de-DE',{timeZone:'Europe/Berlin',...opts}).format(new Date(s));
