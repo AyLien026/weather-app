@@ -1,4 +1,6 @@
 """Download official DWD station KMZ files and produce forecast JSON."""
+import csv
+import re
 import io
 import json
 import math
@@ -71,12 +73,66 @@ def parse(raw, station):
             rain = get("RR1", i)
         hours.append(dict(time=t, temp=temp, dew=dew, humidity=humidity(temp, dew),
                           wind=convert(get("FF", i), 3.6), gust=convert(get("FX1", i), 3.6),
-                          direction=get("DD", i), rain=rain, cloud=get("N", i),
+                          direction=get("DD", i), rain=rain, probability=get("R101", i), weather=get("ww", i), cloud=get("N", i),
                           pressure=convert(get("PPPP", i), .01)))
     if not any(datetime.fromisoformat(x["time"].replace("Z", "+00:00")) > datetime.now(timezone.utc) and x["temp"] is not None for x in hours):
         raise ValueError("No future forecast")
     return dict(station=name, id=station, elevation=num(coords[2]) if len(coords)>2 else None,
-                issue=issue, fetched=now(), hours=hours, source="DWD MOSMIX-L")
+                issue=issue, fetched=now(), hours=hours, source="DWD MOSMIX-L", lon=num(coords[0]) if len(coords)>1 else None, lat=num(coords[1]) if len(coords)>1 else None)
+
+CDC = "https://opendata.dwd.de/climate_environment/CDC/observations_germany/climate/10_minutes/air_temperature/now"
+OBS = []
+
+def read_url(url):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent":"Weather-Monitor/1.1"}), timeout=30) as response:
+        return response.read()
+
+def load_observation_stations():
+    listing = read_url(CDC + "/").decode("utf-8", errors="replace")
+    available = set(re.findall(r"10minutenwerte_TU_(\d{5})_now\.zip", listing))
+    metadata = read_url(CDC + "/zehn_now_tu_Beschreibung_Stationen.txt").decode("latin-1")
+    for line in metadata.splitlines()[2:]:
+        fields = line.split(maxsplit=6)
+        if len(fields) != 7:
+            continue
+        sid, start, end, elev, lat, lon, name = fields
+        if sid.zfill(5) not in available or num(lat) is None or num(lon) is None:
+            continue
+        OBS.append((sid.zfill(5), float(lat), float(lon), name.strip()))
+
+def measurement(result):
+    if result["lat"] is None or result["lon"] is None:
+        return None
+    lat, lon = result["lat"], result["lon"]
+    def distance(st):
+        a = math.sin(math.radians(st[1]-lat)/2)**2 + math.cos(math.radians(lat))*math.cos(math.radians(st[1]))*math.sin(math.radians(st[2]-lon)/2)**2
+        return 6371*2*math.asin(math.sqrt(min(1,a)))
+    for st in sorted(OBS,key=distance)[:3]:
+        km = distance(st)
+        if km > 35:
+            break
+        try:
+            url = CDC + f"/10minutenwerte_TU_{st[0]}_now.zip"
+            with zipfile.ZipFile(io.BytesIO(read_url(url))) as z:
+                file = next(n for n in z.namelist() if "produkt" in n.lower() and n.endswith(".txt"))
+                rows = csv.DictReader(z.read(file).decode("latin-1").splitlines(), delimiter=";")
+                samples=[]
+                for row in rows:
+                    row = {k.strip():v.strip() for k,v in row.items() if k and v}
+                    value=num(row.get("TT_10"))
+                    if value is None or not -90 < value < 60:
+                        continue
+                    time=datetime.strptime(row["MESS_DATUM"],"%Y%m%d%H%M").replace(tzinfo=timezone.utc)
+                    if 0 <= (datetime.now(timezone.utc)-time).total_seconds() <= 10800:
+                        h=num(row.get("RF_10"))
+                        samples.append(dict(time=time.isoformat(),temp=value,humidity=h if h is not None and 0<=h<=100 else None))
+                if samples:
+                    latest=max(samples,key=lambda x:x["time"])
+                    print(f"OBS OK {result['id']}: {st[0]} {km:.1f} km {latest['time']}",flush=True)
+                    return dict(**latest,id=st[0],station=st[3],distance=round(km,1),source=url)
+        except Exception as exc:
+            print(f"OBS unavailable {st[0]}: {exc}",flush=True)
+    return None
 
 def fetch(station):
     url = f"{BASE}/{station}/kml/MOSMIX_L_LATEST_{station}.kmz"
@@ -84,6 +140,7 @@ def fetch(station):
         req = urllib.request.Request(url, headers={"User-Agent": "Weather-Monitor/1.0"})
         with urllib.request.urlopen(req, timeout=40) as response:
             result = parse(response.read(), station)
+        result["observation"] = measurement(result)
         Path(f"site/data/{station}.json").write_text(json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")), encoding="utf-8")
         print(f"OK {station}: {result['station']} {result['issue']}", flush=True)
         return station
@@ -94,6 +151,11 @@ def fetch(station):
 if __name__ == "__main__":
     Path("site/data").mkdir(parents=True, exist_ok=True)
     shutil.copyfile("index.html", "site/index.html")
+    try:
+        load_observation_stations()
+        print(f"Observation stations: {len(OBS)}",flush=True)
+    except Exception as exc:
+        print(f"Observation metadata unavailable: {exc}",flush=True)
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(fetch, STATIONS))
     if "10326" not in results:
