@@ -38,20 +38,24 @@ def parse(raw, station):
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         member = next(n for n in archive.namelist() if n.lower().endswith(".kml"))
         root = ET.fromstring(archive.read(member))
-    issue = root.findtext(".//d:IssueTime", namespaces=NS)
-    times = [n.text for n in root.findall(".//d:ForecastTimeSteps/d:TimeStep", NS)]
-    placemark = root.find(".//k:Placemark", NS)
+    # Normalize namespace prefixes/URIs; DWD uses both http and https variants.
+    for node in root.iter():
+        node.tag = node.tag.rsplit("}", 1)[-1]
+        node.attrib = {k.rsplit("}", 1)[-1]: v for k, v in node.attrib.items()}
+    issue = root.findtext(".//IssueTime")
+    times = [n.text for n in root.findall(".//ForecastTimeSteps/TimeStep")]
+    placemark = root.find(".//Placemark")
     if placemark is None or not times or not issue:
         raise ValueError("Incomplete DWD product")
-    actual_id = placemark.findtext("k:name", namespaces=NS)
+    actual_id = placemark.findtext("name")
     if actual_id != station:
         raise ValueError(f"Unexpected station: {actual_id}")
-    name = placemark.findtext("k:description", namespaces=NS) or station
-    coords = (placemark.findtext("k:Point/k:coordinates", namespaces=NS) or "").split(",")
+    name = placemark.findtext("description") or station
+    coords = (placemark.findtext("Point/coordinates") or "").split(",")
     series = {}
-    for f in placemark.findall(".//d:Forecast", NS):
-        key = f.get(f"{{{DWD}}}elementName")
-        values = (f.findtext("d:value", namespaces=NS) or "").split()
+    for f in placemark.findall(".//Forecast"):
+        key = f.get("elementName")
+        values = (f.findtext("value") or "").split()
         if len(values) == len(times):
             series[key] = [num(v) for v in values]
     if "TTT" not in series or not any(v is not None for v in series["TTT"]):
